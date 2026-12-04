@@ -200,6 +200,53 @@ int carp_test_start_echo_server(void) {
   return port;
 }
 
+/* Start a TLS server in a child process that completes the handshake with one
+   client, then neither reads nor writes for hold_sec seconds before exiting.
+   Returns the port number, or -1 on failure. */
+int carp_test_start_idle_server(int hold_sec) {
+  if (carp_test_generate_cert() != 0) return -1;
+
+  int listen_fd = carp_test_listen();
+  if (listen_fd < 0) return -1;
+  int port = carp_test_listen_port;
+
+  pid_t pid = fork();
+  if (pid < 0) { close(listen_fd); return -1; }
+
+  if (pid == 0) {
+    int client_fd = carp_test_accept_tcp(listen_fd);
+    close(listen_fd);
+    if (client_fd < 0) _exit(1);
+
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx) _exit(1);
+    SSL_CTX_use_certificate_file(ctx, carp_test_cert_path, SSL_FILETYPE_PEM);
+    SSL_CTX_use_PrivateKey_file(ctx, carp_test_key_path, SSL_FILETYPE_PEM);
+
+    SSL *ssl = SSL_new(ctx);
+    SSL_set_fd(ssl, client_fd);
+    if (SSL_accept(ssl) != 1) _exit(1);
+
+    sleep(hold_sec);
+    _exit(0);
+  }
+
+  carp_test_server_pid = pid;
+  close(listen_fd);
+  return port;
+}
+
+static void carp_test_on_alarm(int sig) { (void)sig; }
+
+/* SIGALRM in sec seconds, without SA_RESTART, to interrupt a blocked call. */
+void carp_test_interrupt_after(int sec) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = carp_test_on_alarm;
+  sigaction(SIGALRM, &sa, NULL);
+  alarm(sec);
+}
+
 /* ---------------------------------------------------------------
    Insecure client connect (for loopback tests with self-signed certs)
    --------------------------------------------------------------- */
