@@ -99,6 +99,21 @@ static void carp_tls_capture_ssl_error(int ssl_err) {
   ERR_clear_error();
 }
 
+/* For a failed blocking SSL_read/SSL_write: WANT_READ or WANT_WRITE with
+   EAGAIN there means the set-timeout deadline passed. */
+static void carp_tls_capture_io_error(SSL *ssl, int ssl_err) {
+  int err = errno;
+  int flags = fcntl(SSL_get_fd(ssl), F_GETFL, 0);
+  if ((ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) &&
+      (err == EAGAIN || err == EWOULDBLOCK) && flags >= 0 &&
+      !(flags & O_NONBLOCK)) {
+    carp_tls_set_error("timed out");
+    return;
+  }
+  errno = err;
+  carp_tls_capture_ssl_error(ssl_err);
+}
+
 /* Name the peer the certificate must match. SSL_set1_host took a DNS name or
    an IP literal; OpenSSL 4 deprecates it in favor of one setter per kind. */
 static int carp_tls_set_expected_peer(SSL *ssl, const char *host) {
@@ -215,7 +230,7 @@ int TlsStream_send_(TlsStream *s, String *msg) {
   while (sent < len) {
     int n = SSL_write(s->ssl, *msg + sent, carp_tls_write_chunk(len - sent));
     if (n <= 0) {
-      carp_tls_capture_ssl_error(SSL_get_error(s->ssl, n));
+      carp_tls_capture_io_error(s->ssl, SSL_get_error(s->ssl, n));
       return -1;
     }
     sent += n;
@@ -230,7 +245,7 @@ int TlsStream_send_MINUS_bytes_(TlsStream *s, Array *data) {
     int n = SSL_write(s->ssl, (char *)data->data + sent,
                       carp_tls_write_chunk(len - sent));
     if (n <= 0) {
-      carp_tls_capture_ssl_error(SSL_get_error(s->ssl, n));
+      carp_tls_capture_io_error(s->ssl, SSL_get_error(s->ssl, n));
       return -1;
     }
     sent += n;
@@ -244,7 +259,7 @@ int TlsStream_send_MINUS_bytes_(TlsStream *s, Array *data) {
 static int carp_tls_read_status(SSL *ssl, int r) {
   int err = SSL_get_error(ssl, r);
   if (err == SSL_ERROR_ZERO_RETURN) return 0;
-  carp_tls_capture_ssl_error(err);
+  carp_tls_capture_io_error(ssl, err);
   return -1;
 }
 

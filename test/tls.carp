@@ -6,6 +6,8 @@
 (use Test)
 
 (register test-start-echo-server (Fn [] Int) "carp_test_start_echo_server")
+(register test-start-idle-server (Fn [Int] Int) "carp_test_start_idle_server")
+(register test-interrupt-after (Fn [Int] ()) "carp_test_interrupt_after")
 (register test-generate-cert (Fn [] Int) "carp_test_generate_cert_")
 (register test-connect-insecure
   (Fn [Int] TlsStream)
@@ -36,6 +38,29 @@
           (TlsStream.close s)
           resp))
     (Result.Error e) (Result.Error e)))
+
+; The server hangs up after 10 s, so a broken timeout fails instead of hanging.
+(defn with-idle-server [io]
+  (let [port (test-start-idle-server 10)]
+    (if (= port -1)
+      @"no server"
+      (let-do [s (test-connect-insecure port)
+               outcome (if (= (test-stream-ok &s) 0)
+                 @"no stream"
+                 (do (TlsStream.set-timeout &s 1) (io &s)))]
+        (TlsStream.close s)
+        (test-cleanup)
+        outcome))))
+
+(defn read-outcome [s]
+  (match (the (Result String String) (TlsStream.read s))
+    (Result.Success _) @"read returned"
+    (Result.Error e) e))
+
+(defn send-outcome [s]
+  (match (TlsStream.send s &(String.allocate 67108864 \a))
+    (Result.Success _) @"sent"
+    (Result.Error e) e))
 
 ; Names the stage `connect-classified` reported, so a wrong stage reads
 ; differently from a failure to classify at all.
@@ -211,6 +236,32 @@
                   _ (do (TlsStream.close s) (test-cleanup) false))
               _ (do (TlsStream.close s) (test-cleanup) false))))))
     "loopback TLS echo: send-bytes and read-bytes roundtrip")
+
+  (assert-equal test
+    "timed out"
+    &(with-idle-server read-outcome)
+    "a read from a silent peer past set-timeout reports a timeout")
+
+  (assert-equal test
+    "timed out"
+    &(with-idle-server send-outcome)
+    "a send to a peer that never reads past set-timeout reports a timeout")
+
+  (assert-equal test
+    "TLS protocol error"
+    &(with-idle-server
+      (fn [s] (do (TlsStream.set-nonblocking s) (read-outcome s))))
+    "a read that would block on a non-blocking stream is not a timeout")
+
+  (assert-equal test
+    "TLS protocol error"
+    &(with-idle-server
+      (fn [s]
+        (do
+          (TlsStream.set-timeout s 3)
+          (test-interrupt-after 1)
+          (read-outcome s))))
+    "a read interrupted by a signal is not a timeout")
 
   ; The loopback server presents a self-signed cert. A real client connect
   ; (SSL_VERIFY_PEER) must reject it, and the error must be captured at the
