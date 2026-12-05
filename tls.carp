@@ -174,7 +174,8 @@ Returns bytes read (0 = connection closed), or an error.")
   (doc close! "closes the TLS stream by reference. Safe against double-close.")
   (register close! (Fn [&TlsStream] ()) "TlsStream_close_MINUS_ref")
 
-  (doc set-timeout "sets read and write timeouts in seconds.")
+  (doc set-timeout "sets read and write timeouts in seconds. A blocking read or
+write that runs out of time fails with the error `timed out`.")
   (register set-timeout (Fn [&TlsStream Int] ()))
 
   (doc copy
