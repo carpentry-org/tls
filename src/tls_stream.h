@@ -101,19 +101,21 @@ static void carp_tls_capture_ssl_error(int ssl_err) {
   ERR_clear_error();
 }
 
-/* For a failed blocking SSL_read/SSL_write: WANT_READ or WANT_WRITE with
-   EAGAIN there means the set-timeout deadline passed. */
+/* For a failed blocking SSL_read/SSL_write: WANT_READ or WANT_WRITE there means
+   that the set-timeout deadline passed (EAGAIN) or a signal came (EINTR). */
 static void carp_tls_capture_io_error(SSL *ssl, int ssl_err) {
   int err = errno;
   int flags = fcntl(SSL_get_fd(ssl), F_GETFL, 0);
-  if ((ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) &&
-      (err == EAGAIN || err == EWOULDBLOCK) && flags >= 0 &&
+  int waited =
+      ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE;
+  if (waited && (err == EAGAIN || err == EWOULDBLOCK) && flags >= 0 &&
       !(flags & O_NONBLOCK)) {
     carp_tls_set_error("timed out");
     return;
   }
   errno = err;
-  carp_tls_capture_ssl_error(ssl_err);
+  carp_tls_capture_ssl_error(waited && err == EINTR ? SSL_ERROR_SYSCALL
+                                                    : ssl_err);
 }
 
 /* Name the peer the certificate must match. SSL_set1_host took a DNS name or
@@ -282,6 +284,65 @@ int TlsStream_fd_(TlsStream *s) { return s->fd; }
 /* The stage the last TlsStream_connect_ failed at; 0 if it did not fail. */
 int TlsStream_connect_MINUS_stage_(void) { return carp_tls_last_stage; }
 
+/* SO_RCVTIMEO or SO_SNDTIMEO in ms, 0 if there is no limit. */
+static long long carp_tls_limit(int fd, int opt) {
+  struct timeval tv = { 0, 0 };
+  socklen_t len = sizeof(tv);
+  if (getsockopt(fd, SOL_SOCKET, opt, &tv, &len) != 0) return 0;
+  return tv.tv_sec * 1000LL + tv.tv_usec / 1000;
+}
+
+/* Bytes that went over the socket so far, in both directions. */
+static uint64_t carp_tls_moved(SSL *ssl) {
+  return BIO_number_read(SSL_get_rbio(ssl)) +
+         BIO_number_written(SSL_get_wbio(ssl));
+}
+
+/* *events is what to poll for before the next try, 0 if this was the last. */
+static int carp_tls_try(SSL *ssl, void *buf, int len, int writing,
+                        short *events) {
+  ERR_clear_error();
+  int n = writing ? SSL_write(ssl, buf, len) : SSL_read(ssl, buf, len);
+  int err = SSL_get_error(ssl, n);
+  *events = err == SSL_ERROR_WANT_READ    ? POLLIN
+            : err == SSL_ERROR_WANT_WRITE ? POLLOUT
+                                          : 0;
+  return n;
+}
+
+/* SSL_read or SSL_write that a signal does not end if the stream has a time
+   limit. The limit counts from the last byte that went over the socket. */
+static int carp_tls_io(TlsStream *s, void *buf, int len, int writing) {
+  long long since = carp_tls_now_ms();
+  uint64_t before = carp_tls_moved(s->ssl);
+  short events;
+  int n = carp_tls_try(s->ssl, buf, len, writing, &events);
+  if (events == 0) return n;
+
+  int err = errno;
+  long long limit = carp_tls_limit(s->fd, writing ? SO_SNDTIMEO : SO_RCVTIMEO);
+  int flags = fcntl(s->fd, F_GETFL, 0);
+  if (limit > 0 && flags >= 0 && !(flags & O_NONBLOCK) &&
+      fcntl(s->fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+    int in_time = err == EINTR;
+    if (carp_tls_moved(s->ssl) != before) since = carp_tls_now_ms();
+    do {
+      if (in_time) in_time = carp_tls_wait(s->fd, events, since + limit);
+      /* Also when the limit is over: poll asks for more room than a write. */
+      before = carp_tls_moved(s->ssl);
+      n = carp_tls_try(s->ssl, buf, len, writing, &events);
+      err = errno;
+      if (carp_tls_moved(s->ssl) != before) {
+        since = carp_tls_now_ms();
+        in_time = 1;
+      }
+    } while (events != 0 && in_time);
+    fcntl(s->fd, F_SETFL, flags);
+  }
+  errno = err;
+  return n;
+}
+
 /* SSL_write takes an int length, so clamp each call to INT_MAX rather than
    truncating a size_t remaining into a (possibly negative) int. */
 static int carp_tls_write_chunk(size_t remaining) {
@@ -292,7 +353,7 @@ int TlsStream_send_(TlsStream *s, String *msg) {
   size_t len = strlen(*msg);
   size_t sent = 0;
   while (sent < len) {
-    int n = SSL_write(s->ssl, *msg + sent, carp_tls_write_chunk(len - sent));
+    int n = carp_tls_io(s, *msg + sent, carp_tls_write_chunk(len - sent), 1);
     if (n <= 0) {
       carp_tls_capture_io_error(s->ssl, SSL_get_error(s->ssl, n));
       return -1;
@@ -306,8 +367,8 @@ int TlsStream_send_MINUS_bytes_(TlsStream *s, Array *data) {
   size_t len = data->len;
   size_t sent = 0;
   while (sent < len) {
-    int n = SSL_write(s->ssl, (char *)data->data + sent,
-                      carp_tls_write_chunk(len - sent));
+    int n = carp_tls_io(s, (char *)data->data + sent,
+                        carp_tls_write_chunk(len - sent), 1);
     if (n <= 0) {
       carp_tls_capture_io_error(s->ssl, SSL_get_error(s->ssl, n));
       return -1;
@@ -331,7 +392,7 @@ static int carp_tls_read_status(SSL *ssl, int r) {
    (> 0), 0 on clean close, or -1 on error. */
 String TlsStream_read_(TlsStream *s, int *status) {
   String buf = CARP_MALLOC(TLS_BUF_SIZE + 1);
-  int r = SSL_read(s->ssl, buf, TLS_BUF_SIZE);
+  int r = carp_tls_io(s, buf, TLS_BUF_SIZE, 0);
   if (r > 0) {
     buf[r] = '\0';
     *status = r;
@@ -346,7 +407,7 @@ Array TlsStream_read_MINUS_bytes_(TlsStream *s, int *status) {
   Array buf;
   buf.capacity = TLS_BUF_SIZE;
   buf.data = CARP_MALLOC(TLS_BUF_SIZE);
-  int r = SSL_read(s->ssl, buf.data, TLS_BUF_SIZE);
+  int r = carp_tls_io(s, buf.data, TLS_BUF_SIZE, 0);
   if (r > 0) {
     buf.len = r;
     *status = r;
@@ -371,7 +432,7 @@ int TlsStream_read_MINUS_append_(TlsStream *s, Array *buf) {
     buf->data = grown;
     buf->capacity = new_cap;
   }
-  int r = SSL_read(s->ssl, (char *)buf->data + buf->len, TLS_BUF_SIZE);
+  int r = carp_tls_io(s, (char *)buf->data + buf->len, TLS_BUF_SIZE, 0);
   if (r > 0) {
     buf->len += r;
     return r;

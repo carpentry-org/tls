@@ -1,9 +1,11 @@
 #ifndef CARP_TLS_TEST_HELPERS_H
 #define CARP_TLS_TEST_HELPERS_H
 
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <signal.h>
 
+#include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <openssl/pem.h>
@@ -21,12 +23,12 @@ static int carp_test_generate_cert(void) {
   snprintf(carp_test_key_path, sizeof(carp_test_key_path),
            "/tmp/carp_tls_test_key_%d.pem", getpid());
 
-  EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+  EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
   if (!kctx) return -1;
 
   EVP_PKEY *pkey = NULL;
   if (EVP_PKEY_keygen_init(kctx) <= 0 ||
-      EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, 2048) <= 0 ||
+      EVP_PKEY_CTX_set_ec_paramgen_curve_nid(kctx, NID_X9_62_prime256v1) <= 0 ||
       EVP_PKEY_keygen(kctx, &pkey) <= 0) {
     EVP_PKEY_CTX_free(kctx);
     return -1;
@@ -200,51 +202,90 @@ int carp_test_start_echo_server(void) {
   return port;
 }
 
+/* Fork a server that accepts one TLS connection. Returns its SSL in the child
+   and NULL in the parent, where *port is the port, or -1 on failure. */
+static SSL *carp_test_fork_server(int *port) {
+  *port = -1;
+  if (carp_test_generate_cert() != 0) return NULL;
+
+  int listen_fd = carp_test_listen();
+  if (listen_fd < 0) return NULL;
+
+  pid_t pid = fork();
+  if (pid != 0) {
+    close(listen_fd);
+    if (pid < 0) return NULL;
+    carp_test_server_pid = pid;
+    *port = carp_test_listen_port;
+    return NULL;
+  }
+
+  int client_fd = carp_test_accept_tcp(listen_fd);
+  close(listen_fd);
+  if (client_fd < 0) _exit(1);
+
+  SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+  if (!ctx) _exit(1);
+  SSL_CTX_use_certificate_file(ctx, carp_test_cert_path, SSL_FILETYPE_PEM);
+  SSL_CTX_use_PrivateKey_file(ctx, carp_test_key_path, SSL_FILETYPE_PEM);
+
+  SSL *ssl = SSL_new(ctx);
+  SSL_set_fd(ssl, client_fd);
+  if (SSL_accept(ssl) != 1) _exit(1);
+  return ssl;
+}
+
 /* Start a TLS server in a child process that completes the handshake with one
    client, then neither reads nor writes for hold_sec seconds before exiting.
    Returns the port number, or -1 on failure. */
 int carp_test_start_idle_server(int hold_sec) {
-  if (carp_test_generate_cert() != 0) return -1;
-
-  int listen_fd = carp_test_listen();
-  if (listen_fd < 0) return -1;
-  int port = carp_test_listen_port;
-
-  pid_t pid = fork();
-  if (pid < 0) { close(listen_fd); return -1; }
-
-  if (pid == 0) {
-    int client_fd = carp_test_accept_tcp(listen_fd);
-    close(listen_fd);
-    if (client_fd < 0) _exit(1);
-
-    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-    if (!ctx) _exit(1);
-    SSL_CTX_use_certificate_file(ctx, carp_test_cert_path, SSL_FILETYPE_PEM);
-    SSL_CTX_use_PrivateKey_file(ctx, carp_test_key_path, SSL_FILETYPE_PEM);
-
-    SSL *ssl = SSL_new(ctx);
-    SSL_set_fd(ssl, client_fd);
-    if (SSL_accept(ssl) != 1) _exit(1);
-
+  int port;
+  if (carp_test_fork_server(&port)) {
     sleep(hold_sec);
     _exit(0);
   }
-
-  carp_test_server_pid = pid;
-  close(listen_fd);
   return port;
 }
 
-static void carp_test_on_alarm(int sig) { (void)sig; }
+/* Like the idle server, but every wait_ms it reads total bytes and answers
+   "done". Its first `slow` reads take 50 ms each. Gone after 10 s. */
+int carp_test_start_late_server(int wait_ms, int total, int slow) {
+  int port;
+  SSL *ssl = carp_test_fork_server(&port);
+  if (ssl) {
+    char buf[16384];
+    alarm(10);
+    do {
+      usleep(wait_ms * 1000);
+      for (int left = total, n; left > 0; left -= n) {
+        n = SSL_read(ssl, buf, sizeof(buf));
+        if (n <= 0) _exit(1);
+        if (slow-- > 0) usleep(50000);
+      }
+    } while (SSL_write(ssl, "done", 4) > 0);
+    _exit(0);
+  }
+  return port;
+}
 
-/* SIGALRM in sec seconds, without SA_RESTART, to interrupt a blocked call. */
-void carp_test_interrupt_after(int sec) {
+static volatile sig_atomic_t carp_test_alarms = 0;
+
+static void carp_test_on_alarm(int sig) {
+  if (--carp_test_alarms <= 0) signal(sig, SIG_IGN);
+}
+
+/* count times SIGALRM, every_ms (below 1000) apart, without SA_RESTART. */
+void carp_test_interrupt(int every_ms, int count) {
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = carp_test_on_alarm;
+  carp_test_alarms = count;
   sigaction(SIGALRM, &sa, NULL);
-  alarm(sec);
+
+  struct itimerval t;
+  t.it_value.tv_sec = t.it_interval.tv_sec = 0;
+  t.it_value.tv_usec = t.it_interval.tv_usec = every_ms * 1000;
+  setitimer(ITIMER_REAL, &t, NULL);
 }
 
 /* ---------------------------------------------------------------

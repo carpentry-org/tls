@@ -201,7 +201,8 @@ Returns bytes read (0 = connection closed), or an error.")
   (register close! (Fn [&TlsStream] ()) "TlsStream_close_MINUS_ref")
 
   (doc set-timeout "sets read and write timeouts in seconds. A blocking read or
-write that runs out of time fails with the error `timed out`.")
+write that runs out of time fails with the error `timed out`; a signal does not
+end it early.")
   (register set-timeout (Fn [&TlsStream Int] ()))
 
   (doc copy

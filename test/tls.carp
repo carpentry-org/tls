@@ -7,7 +7,10 @@
 
 (register test-start-echo-server (Fn [] Int) "carp_test_start_echo_server")
 (register test-start-idle-server (Fn [Int] Int) "carp_test_start_idle_server")
-(register test-interrupt-after (Fn [Int] ()) "carp_test_interrupt_after")
+(register test-start-late-server
+  (Fn [Int Int Int] Int)
+  "carp_test_start_late_server")
+(register test-interrupt (Fn [Int Int] ()) "carp_test_interrupt")
 (register test-generate-cert (Fn [] Int) "carp_test_generate_cert_")
 (register test-connect-insecure
   (Fn [Int] TlsStream)
@@ -43,28 +46,51 @@
           resp))
     (Result.Error e) (Result.Error e)))
 
-; The server hangs up after 10 s, so a broken timeout fails instead of hanging.
-(defn with-idle-server [io]
-  (let [port (test-start-idle-server 10)]
-    (if (= port -1)
-      @"no server"
-      (let-do [s (test-connect-insecure port)
-               outcome (if (= (test-stream-ok &s) 0)
-                 @"no stream"
-                 (do (TlsStream.set-timeout &s 1) (io &s)))]
-        (TlsStream.close s)
-        (test-cleanup)
-        outcome))))
+; The servers hang up after 10 s, so a broken timeout fails instead of hanging.
+(defn with-server [port io]
+  (if (= port -1)
+    @"no server"
+    (let-do [s (test-connect-insecure port)
+             outcome (if (= (test-stream-ok &s) 0)
+               @"no stream"
+               (do (TlsStream.set-timeout &s 1) (io &s)))]
+      (test-interrupt 0 0)
+      (TlsStream.close s)
+      (test-cleanup)
+      outcome)))
+
+(defn with-idle-server [io] (with-server (test-start-idle-server 10) io))
 
 (defn read-outcome [s]
   (match (the (Result String String) (TlsStream.read s))
-    (Result.Success _) @"read returned"
+    (Result.Success answer) answer
     (Result.Error e) e))
 
-(defn send-outcome [s]
-  (match (TlsStream.send s &(String.allocate 67108864 \a))
-    (Result.Success _) @"sent"
+(defn read-bytes-outcome [s]
+  (match (TlsStream.read-bytes s)
+    (Result.Success answer) (String.from-bytes &answer)
     (Result.Error e) e))
+
+(defn read-append-outcome [s]
+  (let [buf (the (Array Byte) [])]
+    (match (TlsStream.read-append s &buf)
+      (Result.Success _) (String.from-bytes &buf)
+      (Result.Error e) e)))
+
+; `interrupt` runs once the data is there, right before the send.
+(defn send-outcome [s size interrupt]
+  (let-do [data (String.allocate size \a)]
+    (interrupt)
+    (match (TlsStream.send s &data)
+      (Result.Success _) (read-outcome s)
+      (Result.Error e) e)))
+
+(defn send-bytes-outcome [s size interrupt]
+  (let-do [data (String.to-bytes &(String.allocate size \a))]
+    (interrupt)
+    (match (TlsStream.send-bytes s &data)
+      (Result.Success _) (read-outcome s)
+      (Result.Error e) e)))
 
 ; Names the stage `connect-classified` reported, so a wrong stage reads
 ; differently from a failure to classify at all.
@@ -87,18 +113,22 @@
     (Uint64.to-long
       (Uint64./ (Uint64.- (System.nanotime) start) (Uint64.from-long 1000000l)))))
 
+; Adds the time if a limit of 1 s cannot be what ended the call.
+(defn on-time [outcome start]
+  (let [ms (elapsed-ms start)]
+    (if (and (>= ms 900) (< ms 3000)) outcome (fmt "%s after %d ms" &outcome ms))))
+
 ; The server hangs up after 5 s, so a broken timeout fails instead of hanging.
 (defn connect-to-silent-server []
   (let [port (test-start-silent-server 5)]
     (if (= port -1)
       @"no server"
       (let-do [start (System.nanotime)
-               outcome (tls-connect-timeout-str "127.0.0.1" port 1)
-               ms (elapsed-ms start)]
+               outcome (on-time
+                 (tls-connect-timeout-str "127.0.0.1" port 1)
+                 start)]
         (test-cleanup)
-        (if (and (>= ms 900) (< ms 3000))
-          outcome
-          (fmt "%s after %d ms" &outcome ms))))))
+        outcome))))
 
 (deftest test
   (assert-true test
@@ -271,7 +301,7 @@
 
   (assert-equal test
     "timed out"
-    &(with-idle-server send-outcome)
+    &(with-idle-server (fn [s] (send-outcome s 67108864 (fn [] ()))))
     "a send to a peer that never reads past set-timeout reports a timeout")
 
   (assert-equal test
@@ -281,14 +311,51 @@
     "a read that would block on a non-blocking stream is not a timeout")
 
   (assert-equal test
-    "TLS protocol error"
+    "done, done, done"
+    &(with-server (test-start-late-server 250 0 0)
+                  (fn [s]
+                    (do
+                      (TlsStream.set-timeout s 5)
+                      (test-interrupt 50 100)
+                      (fmt "%s, %s, %s"
+                           &(read-outcome s)
+                           &(read-bytes-outcome s)
+                           &(read-append-outcome s)))))
+    "read, read-bytes and read-append with a timeout go on after a signal")
+
+  (assert-equal test
+    "timed out"
     &(with-idle-server
       (fn [s]
-        (do
-          (TlsStream.set-timeout s 3)
-          (test-interrupt-after 1)
-          (read-outcome s))))
-    "a read interrupted by a signal is not a timeout")
+        (let-do [start (System.nanotime)]
+          (test-interrupt 100 40)
+          (on-time (read-outcome s) start))))
+    "signals do not extend the timeout of a read")
+
+  (assert-equal test
+    "done"
+    &(with-server (test-start-late-server 400 16000000 0)
+                  (fn [s]
+                    (send-bytes-outcome s
+                                        16000000
+                                        (fn [] (test-interrupt 50 100)))))
+    "send-bytes with a timeout goes on after a signal")
+
+  ; Linux polls as writable only when a third of the send buffer is free, and
+  ; this server does not free that much within a second.
+  (assert-equal test
+    "done"
+    &(with-server (test-start-late-server 400 16000000 40)
+                  (fn [s]
+                    (send-outcome s 16000000 (fn [] (test-interrupt 100 2)))))
+    "send with a timeout to a slow reader goes on after a signal")
+
+  (assert-equal test
+    "Interrupted system call"
+    &(with-idle-server
+      (fn [s]
+        (do (TlsStream.set-timeout s 0) (test-interrupt 200 1) (read-outcome s))))
+    "a signal ends a read without a timeout")
 
   ; The loopback server presents a self-signed cert. A real client connect
   ; (SSL_VERIFY_PEER) must reject it, and the error must be captured at the
