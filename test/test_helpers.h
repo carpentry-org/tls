@@ -106,6 +106,9 @@ static int carp_test_listen(void) {
 
   int opt = 1;
   setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+  /* Left alone, macOS may grow it to 1 MB and report room by the quarter. */
+  opt = 64 * 1024;
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &opt, sizeof(opt));
 
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof(addr));
@@ -220,6 +223,7 @@ static SSL *carp_test_fork_server(int *port) {
     return NULL;
   }
 
+  signal(SIGALRM, SIG_DFL); /* an earlier row may have left its handler */
   int client_fd = carp_test_accept_tcp(listen_fd);
   close(listen_fd);
   if (client_fd < 0) _exit(1);
@@ -248,7 +252,8 @@ int carp_test_start_idle_server(int hold_sec) {
 }
 
 /* Like the idle server, but every wait_ms it reads total bytes and answers
-   "done". Its first `slow` reads take 50 ms each. Gone after 10 s. */
+   "done". Its first `slow` reads come 4 at a time, every 125 ms. Gone after
+   10 s. */
 int carp_test_start_late_server(int wait_ms, int total, int slow) {
   int port;
   SSL *ssl = carp_test_fork_server(&port);
@@ -260,9 +265,30 @@ int carp_test_start_late_server(int wait_ms, int total, int slow) {
       for (int left = total, n; left > 0; left -= n) {
         n = SSL_read(ssl, buf, sizeof(buf));
         if (n <= 0) _exit(1);
-        if (slow-- > 0) usleep(50000);
+        if (slow > 0 && --slow % 4 == 0) usleep(125000);
       }
     } while (SSL_write(ssl, "done", 4) > 0);
+    _exit(0);
+  }
+  return port;
+}
+
+/* An idle server that sends "done" as one record in 5 pieces, 400 ms apart. */
+int carp_test_start_pieces_server(void) {
+  int port;
+  SSL *ssl = carp_test_fork_server(&port);
+  if (ssl) {
+    int fd = SSL_get_fd(ssl);
+    BIO *out = BIO_new(BIO_s_mem());
+    SSL_set0_wbio(ssl, out);
+    SSL_write(ssl, "done", 4);
+    char *p;
+    long n = BIO_get_mem_data(out, &p);
+    for (int i = 0; i < 5; i++) {
+      usleep(400000);
+      if (write(fd, p + i * n / 5, (i + 1) * n / 5 - i * n / 5) < 0) _exit(1);
+    }
+    sleep(10);
     _exit(0);
   }
   return port;

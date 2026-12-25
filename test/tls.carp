@@ -10,6 +10,7 @@
 (register test-start-late-server
   (Fn [Int Int Int] Int)
   "carp_test_start_late_server")
+(register test-start-pieces-server (Fn [] Int) "carp_test_start_pieces_server")
 (register test-interrupt (Fn [Int Int] ()) "carp_test_interrupt")
 (register test-generate-cert (Fn [] Int) "carp_test_generate_cert_")
 (register test-connect-insecure
@@ -334,6 +335,12 @@
 
   (assert-equal test
     "done"
+    &(with-server (test-start-pieces-server)
+                  (fn [s] (do (test-interrupt 900 1) (read-outcome s))))
+    "the timeout of a read counts from the last piece of a record")
+
+  (assert-equal test
+    "done"
     &(with-server (test-start-late-server 400 16000000 0)
                   (fn [s]
                     (send-bytes-outcome s
@@ -341,13 +348,16 @@
                                         (fn [] (test-interrupt 50 100)))))
     "send-bytes with a timeout goes on after a signal")
 
-  ; Linux polls as writable only when a third of the send buffer is free, and
-  ; this server does not free that much within a second.
+  ; Within the limit this server reads more than the 256 KB that macOS waits for,
+  ; but less than a third of the send buffer, which Linux polls for.
   (assert-equal test
     "done"
-    &(with-server (test-start-late-server 400 16000000 40)
-                  (fn [s]
-                    (send-outcome s 16000000 (fn [] (test-interrupt 100 2)))))
+    &(with-server
+      (test-start-late-server 1000 16000000 48)
+      (fn [s]
+        (do
+          (TlsStream.set-timeout s 2)
+          (send-outcome s 16000000 (fn [] (test-interrupt 100 2))))))
     "send with a timeout to a slow reader goes on after a signal")
 
   (assert-equal test
