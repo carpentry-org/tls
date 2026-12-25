@@ -78,6 +78,21 @@
       (Result.Success _) (String.from-bytes &buf)
       (Result.Error e) e)))
 
+(defn read-append-nb-outcome [s]
+  (let-do [buf (the (Array Byte) [])]
+    (TlsStream.set-nonblocking s)
+    (match (TlsStream.read-append-nb s &buf)
+      (Result.Success n)
+        (if (= n TlsStream.read-blocked) @"would block" (Int.str n))
+      (Result.Error e) e)))
+
+; The first read of `s` takes the session tickets, which would clear the error.
+(defn after-other-stream-hung-up [f]
+  (let-do [gone (test-connect-insecure (test-start-idle-server 0))]
+    (ignore (read-outcome &gone))
+    (with-idle-server
+      (fn [s] (do (ignore (read-outcome s)) (TlsStream.close! &gone) (~f s))))))
+
 ; `interrupt` runs once the data is there, right before the send.
 (defn send-outcome [s size interrupt]
   (let-do [data (String.allocate size \a)]
@@ -366,6 +381,16 @@
       (fn [s]
         (do (TlsStream.set-timeout s 0) (test-interrupt 200 1) (read-outcome s))))
     "a signal ends a read without a timeout")
+
+  (assert-equal test
+    "timed out"
+    &(after-other-stream-hung-up &read-outcome)
+    "a timeout is not reported as the error of another stream")
+
+  (assert-equal test
+    "would block"
+    &(after-other-stream-hung-up &read-append-nb-outcome)
+    "a non-blocking read does not report the error of another stream")
 
   ; The loopback server presents a self-signed cert. A real client connect
   ; (SSL_VERIFY_PEER) must reject it, and the error must be captured at the

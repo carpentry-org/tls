@@ -490,6 +490,7 @@ void TlsStream_set_MINUS_nonblocking(TlsStream *s) {
  */
 int TlsStream_send_MINUS_nb_(TlsStream *s, Array *data, int offset) {
   if (offset >= (int)data->len) return 0;
+  ERR_clear_error();
   int n = SSL_write(s->ssl, (char *)data->data + offset,
                     carp_tls_write_chunk(data->len - (size_t)offset));
   if (n > 0) return n;
@@ -521,6 +522,7 @@ int TlsStream_read_MINUS_append_MINUS_nb_(TlsStream *s, Array *buf) {
     buf->data = grown;
     buf->capacity = new_cap;
   }
+  ERR_clear_error();
   int r = SSL_read(s->ssl, (char *)buf->data + buf->len, TLS_BUF_SIZE);
   if (r > 0) {
     buf->len += r;
